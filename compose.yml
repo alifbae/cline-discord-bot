@@ -5,22 +5,23 @@ services:
     restart: unless-stopped
     environment:
       - DISCORD_BOT_TOKEN=${DISCORD_BOT_TOKEN}
-      - CLINE_PATH=/usr/local/bin/cline
+      - CLINE_PATH=/usr/lib/node_modules/@cline/cli/bin/clite
       - WORKING_DIR=/workspace
-      - DEFAULT_MODEL=claude-sonnet-4
+      - DEFAULT_MODEL=claude-sonnet-4-6
       - COMMAND_PREFIX=!
       - ALLOWED_USER_IDS=${ALLOWED_USER_IDS:-}
     volumes:
       - /home/alif:/workspace:rw
-      - /home/alif/.cline:/root/.cline:ro
+      - /home/alif/.cline:/root/.cline:rw
       - ./data:/app/data
+      - /var/run/docker.sock:/var/run/docker.sock:rw
+      - /var/log:/host/var/log:ro
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
     networks:
       - internal
+    user: "0:0"
 
 networks:
   internal:
     external: true
-
-# Note: This setup mounts your existing Cline configuration,
-# so you don't need to provide the Anthropic API key separately.
-# Cline will use your already-configured credentials.

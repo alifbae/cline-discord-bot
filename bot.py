@@ -42,10 +42,11 @@ def is_authorized(user_id: int) -> bool:
     return user_id in allowed_users
 
 
-async def run_cline(prompt: str, timeout: int = 300, yolo: bool = False) -> tuple[str, bool]:
+async def run_cline(prompt: str, timeout: int = 300, yolo: bool = False, status_callback=None) -> tuple[str, bool]:
     """
     Execute a Cline task and return the result
     Returns: (output, success)
+    status_callback: async function to call with progress updates
     """
     try:
         # Build command
@@ -66,7 +67,7 @@ async def run_cline(prompt: str, timeout: int = 300, yolo: bool = False) -> tupl
         # Set up environment (Cline will use its own config from ~/.cline)
         env = os.environ.copy()
         
-        # Run command
+        # Run command with streaming
         process = await asyncio.create_subprocess_exec(
             *cmd,
             env=env,
@@ -75,17 +76,64 @@ async def run_cline(prompt: str, timeout: int = 300, yolo: bool = False) -> tupl
             cwd=WORKING_DIR
         )
         
+        # Stream output
+        output_lines = []
+        current_text = ""
+        iteration = 0
+        
         try:
-            stdout, stderr = await asyncio.wait_for(
-                process.communicate(),
-                timeout=timeout + 10
-            )
+            async def read_stream():
+                nonlocal current_text, iteration
+                while True:
+                    line = await asyncio.wait_for(
+                        process.stdout.readline(),
+                        timeout=timeout + 10
+                    )
+                    if not line:
+                        break
+                    
+                    line_str = line.decode('utf-8').strip()
+                    if line_str:
+                        output_lines.append(line_str)
+                        
+                        # Try to parse and update status
+                        try:
+                            data = json.loads(line_str)
+                            
+                            # Update on iteration changes
+                            if data.get('type') == 'agent_event':
+                                event = data.get('event', {})
+                                if event.get('type') == 'iteration_start':
+                                    iteration = event.get('iteration', 0)
+                                    if status_callback:
+                                        await status_callback(f"🔄 Iteration {iteration}...")
+                                
+                                # Show thinking text as it streams
+                                elif event.get('type') == 'content_start':
+                                    new_text = event.get('accumulated', event.get('text', ''))
+                                    if new_text and new_text != current_text:
+                                        current_text = new_text
+                                        if status_callback and len(current_text) > 20:
+                                            preview = current_text[:200] + "..." if len(current_text) > 200 else current_text
+                                            await status_callback(f"💭 {preview}")
+                        except json.JSONDecodeError:
+                            pass
+            
+            # Read stdout
+            await read_stream()
+            
+            # Wait for process to complete
+            await asyncio.wait_for(process.wait(), timeout=10)
+            
+            # Get stderr if any
+            stderr_data = await process.stderr.read()
+            errors = stderr_data.decode('utf-8').strip()
+            
         except asyncio.TimeoutError:
             process.kill()
             return f"⏱️ Task timed out after {timeout} seconds", False
         
-        output = stdout.decode('utf-8').strip()
-        errors = stderr.decode('utf-8').strip()
+        output = '\n'.join(output_lines)
         
         if process.returncode != 0:
             error_msg = f"⚠️ Task failed (exit code {process.returncode})\n"
@@ -93,16 +141,31 @@ async def run_cline(prompt: str, timeout: int = 300, yolo: bool = False) -> tupl
                 error_msg += f"```\n{errors[:1000]}\n```"
             return error_msg, False
         
-        # Try to parse JSON output
+        # Try to parse JSON output - extract the actual response text
         try:
             lines = [line for line in output.split('\n') if line.strip()]
+            
+            # Look for the final result with text
             for line in reversed(lines):
                 try:
                     data = json.loads(line)
+                    
+                    # Check for run_result with text
+                    if data.get('type') == 'run_result' and 'text' in data:
+                        return data['text'], True
+                    
+                    # Check for agent_event with done reason and text
+                    if data.get('type') == 'agent_event':
+                        event = data.get('event', {})
+                        if event.get('type') == 'done' and 'text' in event:
+                            return event['text'], True
+                    
+                    # Fallback to message or result fields
                     if 'result' in data:
                         return data['result'], True
                     elif 'message' in data:
                         return data['message'], True
+                        
                 except json.JSONDecodeError:
                     continue
         except Exception:
@@ -204,10 +267,28 @@ async def ask_command(ctx, *, prompt: str):
     
     # Send thinking message
     thinking_msg = await ctx.send("🤔 Thinking...")
+    last_update_time = asyncio.get_event_loop().time()
+    
+    # Callback to update status message
+    async def update_status(status_text):
+        nonlocal last_update_time
+        # Rate limit updates to once per 2 seconds
+        current_time = asyncio.get_event_loop().time()
+        if current_time - last_update_time >= 2:
+            try:
+                await thinking_msg.edit(content=status_text)
+                last_update_time = current_time
+            except:
+                pass
     
     try:
-        # Run Cline
-        result, success = await run_cline(prompt, timeout=300, yolo=False)
+        # Run Cline with streaming
+        result, success = await run_cline(
+            prompt, 
+            timeout=300, 
+            yolo=False,
+            status_callback=update_status
+        )
         
         # Split result into chunks if too long (Discord 2000 char limit)
         chunks = [result[i:i+1900] for i in range(0, len(result), 1900)]
@@ -217,9 +298,9 @@ async def ask_command(ctx, *, prompt: str):
         for i, chunk in enumerate(chunks):
             if i == 0:
                 emoji = "✅" if success else "⚠️"
-                await ctx.send(f"{emoji} **Result:**\n```\n{chunk}\n```")
+                await ctx.send(f"{emoji} **Result:**\n{chunk}")
             else:
-                await ctx.send(f"```\n{chunk}\n```")
+                await ctx.send(chunk)
                 
     except Exception as e:
         await thinking_msg.delete()
@@ -264,9 +345,9 @@ async def yolo_command(ctx, *, prompt: str):
         for i, chunk in enumerate(chunks):
             if i == 0:
                 emoji = "✅" if success else "⚠️"
-                await ctx.send(f"{emoji} **Result:**\n```\n{chunk}\n```")
+                await ctx.send(f"{emoji} **Result:**\n{chunk}")
             else:
-                await ctx.send(f"```\n{chunk}\n```")
+                await ctx.send(chunk)
                 
     except asyncio.TimeoutError:
         await ctx.send("❌ Confirmation timeout. Task cancelled.")
@@ -292,7 +373,7 @@ async def status_command(ctx):
         # Split into chunks if needed
         chunks = [result[i:i+1900] for i in range(0, len(result), 1900)]
         for chunk in chunks:
-            await ctx.send(f"```\n{chunk}\n```")
+            await ctx.send(chunk)
             
     except Exception as e:
         await thinking_msg.delete()
